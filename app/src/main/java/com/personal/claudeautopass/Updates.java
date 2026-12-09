@@ -11,6 +11,9 @@ import java.util.Locale;
 
 final class Updates {
     static final String REPO = "tiger-git2022/claude-auto-pass";
+    static final String PROXY_HOST = "gh.19890704.xyz";
+    static final String PROXY_ORIGIN = "https://" + PROXY_HOST;
+    static final String PROXY_GITHUB_PREFIX = PROXY_ORIGIN + "/github/";
     static final String RELEASES = "https://github.com/" + REPO + "/releases";
     static final String APK_NAME = "claude-auto-pass.apk";
     static final class Release {
@@ -21,7 +24,14 @@ final class Updates {
         }
     }
     static Release latest() throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL("https://api.github.com/repos/" + REPO + "/releases/latest").openConnection();
+        try {
+            return latestFrom(PROXY_ORIGIN + "/api/repos/" + REPO + "/releases/latest", true);
+        } catch (Exception ignored) {
+            return latestFrom("https://api.github.com/repos/" + REPO + "/releases/latest", false);
+        }
+    }
+    private static Release latestFrom(String apiUrl, boolean useProxy) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) new URL(apiUrl).openConnection();
         connection.setConnectTimeout(15000); connection.setReadTimeout(20000);
         connection.setRequestProperty("Accept", "application/vnd.github+json");
         connection.setRequestProperty("User-Agent", "ClaudeAutoPass-Android");
@@ -47,8 +57,15 @@ final class Updates {
                 if (!APK_NAME.equals(asset.optString("name"))) continue;
                 String url = asset.getString("browser_download_url");
                 URI uri = new URI(url);
-                if (!"https".equals(uri.getScheme()) || !"github.com".equals(uri.getHost()) || uri.getUserInfo() != null
-                    || !uri.getPath().startsWith("/" + REPO + "/releases/download/")) throw new IOException("更新地址不属于项目仓库");
+                boolean directRepo = "github.com".equals(uri.getHost())
+                    && uri.getPath().startsWith("/" + REPO + "/releases/download/");
+                boolean proxyRepo = PROXY_HOST.equals(uri.getHost())
+                    && uri.getPath().startsWith("/github/" + REPO + "/releases/download/");
+                if (!"https".equals(uri.getScheme()) || uri.getUserInfo() != null || (!directRepo && !proxyRepo))
+                    throw new IOException("更新地址不属于项目仓库");
+                if (useProxy && directRepo) {
+                    url = PROXY_GITHUB_PREFIX + url.substring("https://github.com/".length());
+                }
                 String digest = asset.optString("digest", "");
                 if (!digest.matches("sha256:[0-9a-fA-F]{64}")) digest = "";
                 return new Release(version, release.optString("body", "暂无更新说明 / No release notes."), url, digest.replace("sha256:", "").toLowerCase(Locale.ROOT), asset.optLong("size", 0));
@@ -88,7 +105,15 @@ final class Updates {
                 // A unique file avoids overwriting an APK that a package installer may still be reading.
                 String fileName = "update-" + System.currentTimeMillis() + ".apk";
                 File part = new File(folder, fileName + ".part");
-                fetch(release.url, part);
+                try {
+                    fetch(release.url, part);
+                } catch (IOException proxyError) {
+                    if (!release.url.startsWith(PROXY_GITHUB_PREFIX)) throw proxyError;
+                    part.delete();
+                    PROGRESS.downloaded = 0;
+                    String directUrl = "https://github.com/" + release.url.substring(PROXY_GITHUB_PREFIX.length());
+                    fetch(directUrl, part);
+                }
                 if (release.size > 0 && part.length() != release.size) throw new IOException("下载不完整，请重试");
                 if (!part.renameTo(new File(folder, fileName))) throw new IOException("无法保存更新文件");
                 Control.prefs(c).edit().putString("download_file", fileName).putString("download_version", release.version)
