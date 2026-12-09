@@ -25,6 +25,9 @@ namespace ClaudeAutoPass
     /// <summary>Checks GitHub for newer win-v*-tN releases and replaces this exe in place.</summary>
     static class Updater
     {
+        const string ProxyHost = "gh.19890704.xyz";
+        const string ProxyOrigin = "https://" + ProxyHost;
+        const string ProxyGithubPrefix = ProxyOrigin + "/github/";
         static readonly HttpClient Http = CreateClient();
 
         static HttpClient CreateClient()
@@ -39,20 +42,30 @@ namespace ClaudeAutoPass
         /// <summary>Newest Windows release, or null when none is newer than this build.</summary>
         public static async Task<Release> CheckAsync()
         {
-            // The website's release feed and tag list first: GitHub's API allows only 60 anonymous calls an hour per IP
-            // address, shared by everyone behind the same proxy or VPN exit, so "403 rate limit exceeded" is common.
-            // The API is the fallback, in case the website's feed is ever unavailable.
-            Release best;
-            try { best = await NewestFromWebsiteAsync().ConfigureAwait(false); }
+            // Prefer our custom Cloudflare Worker proxy for direct access without VPN, then fall back to GitHub directly.
+            // Within each host, try the website feed/tags first to avoid the 60 req/hr unauthenticated API rate limit.
+            Release best = null;
+            try { best = await CheckFromHostAsync(useProxy: true).ConfigureAwait(false); }
+            catch (Exception)
+            {
+                best = await CheckFromHostAsync(useProxy: false).ConfigureAwait(false);
+            }
+            return best != null && Versioning.IsNewer(best.Tag, AppInfo.Version) ? best : null;
+        }
+
+        static async Task<Release> CheckFromHostAsync(bool useProxy)
+        {
+            string site = (useProxy ? ProxyGithubPrefix : "https://github.com/") + AppInfo.Repo;
+            string apiBase = (useProxy ? ProxyOrigin + "/api/repos/" : "https://api.github.com/repos/") + AppInfo.Repo;
+            try { return await NewestFromWebsiteAsync(site).ConfigureAwait(false); }
             catch (Exception webError) when (webError is HttpRequestException || webError is TaskCanceledException || webError is System.Xml.XmlException)
             {
-                try { best = await NewestFromApiAsync().ConfigureAwait(false); }
+                try { return await NewestFromApiAsync(apiBase, useProxy).ConfigureAwait(false); }
                 catch (Exception apiError) when (apiError is HttpRequestException || apiError is TaskCanceledException)
                 {
                     throw new HttpRequestException($"网页：{webError.Message}；GitHub 接口：{apiError.Message}");
                 }
             }
-            return best != null && Versioning.IsNewer(best.Tag, AppInfo.Version) ? best : null;
         }
 
         static async Task<string> GetAsync(string url, string accept)
@@ -79,14 +92,15 @@ namespace ClaudeAutoPass
         }
 
         /// <summary>Newest Windows release from the GitHub API (has the exe's SHA-256), or null.</summary>
-        internal static async Task<Release> NewestFromApiAsync()
+        internal static async Task<Release> NewestFromApiAsync(string apiBase = null, bool useProxy = false)
         {
+            apiBase = apiBase ?? ("https://api.github.com/repos/" + AppInfo.Repo);
             // Android and Windows releases share the list, so read every page instead of trusting the first one.
             var serializer = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
             var releases = new List<Dictionary<string, object>>();
             for (int page = 1; page <= 20; page++)
             {
-                string json = await GetAsync("https://api.github.com/repos/" + AppInfo.Repo + "/releases?per_page=100&page=" + page, null).ConfigureAwait(false);
+                string json = await GetAsync(apiBase + "/releases?per_page=100&page=" + page, null).ConfigureAwait(false);
                 List<Dictionary<string, object>> batch = serializer.Deserialize<ArrayList>(json).OfType<Dictionary<string, object>>().ToList();
                 releases.AddRange(batch);
                 if (batch.Count < 100) break;
@@ -105,8 +119,8 @@ namespace ClaudeAutoPass
                     foreach (Dictionary<string, object> a in list.OfType<Dictionary<string, object>>())
                     {
                         string name = Str(a, "name");
-                        if (name == AppInfo.AssetName) { release.ExeUrl = Str(a, "browser_download_url"); release.ExeDigest = Str(a, "digest"); }
-                        else if (name == "SHA256SUMS.txt") release.SumsUrl = Str(a, "browser_download_url");
+                        if (name == AppInfo.AssetName) { release.ExeUrl = ToProxyUrl(Str(a, "browser_download_url"), useProxy); release.ExeDigest = Str(a, "digest"); }
+                        else if (name == "SHA256SUMS.txt") release.SumsUrl = ToProxyUrl(Str(a, "browser_download_url"), useProxy);
                     }
                 }
                 if (release.ExeUrl == null) continue;
@@ -116,15 +130,20 @@ namespace ClaudeAutoPass
             return best;
         }
 
+        static string ToProxyUrl(string url, bool useProxy) =>
+            useProxy && url != null && url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase)
+                ? ProxyGithubPrefix + url.Substring("https://github.com/".Length)
+                : url;
+
         /// <summary>
         /// Newest complete Windows release from the website instead of the API: the release feed (newest 10 releases, with
         /// notes), or, if none of those is a complete Windows release, the repository's tag list. A release counts only once
         /// its SHA256SUMS.txt downloads and names the exe (a tag can exist before its release has files, or without one when
         /// a build failed); that checksum then verifies the download.
         /// </summary>
-        internal static async Task<Release> NewestFromWebsiteAsync()
+        internal static async Task<Release> NewestFromWebsiteAsync(string site = null)
         {
-            string site = "https://github.com/" + AppInfo.Repo;
+            site = site ?? ("https://github.com/" + AppInfo.Repo);
             var notesByTag = new Dictionary<string, string>();
             string feed = await GetAsync(site + "/releases.atom", "application/atom+xml").ConfigureAwait(false);
             System.Xml.Linq.XNamespace atom = "http://www.w3.org/2005/Atom";
@@ -141,14 +160,14 @@ namespace ClaudeAutoPass
 
             // Nothing complete among the newest tags (say, several failed builds in a row): report it as a failure so
             // CheckAsync asks the API instead of saying "up to date".
-            return await NewestFromTagsAsync(notesByTag).ConfigureAwait(false)
+            return await NewestFromTagsAsync(notesByTag, site).ConfigureAwait(false)
                 ?? throw new HttpRequestException("网页上没找到带安装文件的 Windows 版本 / no complete Windows release on the website");
         }
 
         /// <summary>Newest complete Windows release from the repository's tag list (no notes unless given).</summary>
-        internal static async Task<Release> NewestFromTagsAsync(Dictionary<string, string> notesByTag)
+        internal static async Task<Release> NewestFromTagsAsync(Dictionary<string, string> notesByTag, string site = null)
         {
-            string site = "https://github.com/" + AppInfo.Repo;
+            site = site ?? ("https://github.com/" + AppInfo.Repo);
             // Smart-HTTP ref advertisement: lines like "<sha> refs/tags/win-v1.2.8" (older ones "win-v1.2.7-t1").
             string refs = await GetAsync(site + ".git/info/refs?service=git-upload-pack", null).ConfigureAwait(false);
             var tags = System.Text.RegularExpressions.Regex.Matches(refs, @"refs/tags/(win-v[0-9]+\.[0-9]+\.[0-9]+(?:-t[0-9]+)?)(?![0-9.^-])")
@@ -207,9 +226,16 @@ namespace ClaudeAutoPass
         static void RequireRepoUrl(string url)
         {
             var uri = new Uri(url);
-            if (uri.Scheme != "https" || uri.Host != "github.com" || !uri.AbsolutePath.StartsWith("/" + AppInfo.Repo + "/releases/download/", StringComparison.Ordinal))
+            bool directRepo = uri.Host == "github.com" && uri.AbsolutePath.StartsWith("/" + AppInfo.Repo + "/releases/download/", StringComparison.Ordinal);
+            bool proxyRepo = uri.Host == ProxyHost && uri.AbsolutePath.StartsWith("/github/" + AppInfo.Repo + "/releases/download/", StringComparison.Ordinal);
+            if (uri.Scheme != "https" || (!directRepo && !proxyRepo))
                 throw new InvalidDataException("更新地址不属于项目仓库 / Update URL is outside the project repository");
         }
+
+        static string DirectGitHubUrl(string url) =>
+            url != null && url.StartsWith(ProxyGithubPrefix, StringComparison.OrdinalIgnoreCase)
+                ? "https://github.com/" + url.Substring(ProxyGithubPrefix.Length)
+                : null;
 
         /// <summary>Downloads and verifies the new exe, returning its temporary path.</summary>
         public static async Task<string> DownloadAsync(Release release, IProgress<int> progress)
@@ -220,13 +246,41 @@ namespace ClaudeAutoPass
             if (expected == null && release.SumsUrl != null)
             {
                 RequireRepoUrl(release.SumsUrl);
-                string sums = await Http.GetStringAsync(release.SumsUrl).ConfigureAwait(false);
+                string sums;
+                try { sums = await Http.GetStringAsync(release.SumsUrl).ConfigureAwait(false); }
+                catch (Exception) when (DirectGitHubUrl(release.SumsUrl) != null)
+                {
+                    sums = await Http.GetStringAsync(DirectGitHubUrl(release.SumsUrl)).ConfigureAwait(false);
+                }
                 expected = ChecksumFor(sums);
             }
             if (expected == null) throw new InvalidDataException("缺少 SHA-256 校验值 / Missing SHA-256 checksum");
 
             string target = Path.Combine(Path.GetTempPath(), "claude-auto-pass-" + release.Tag + ".exe");
-            using (HttpResponseMessage response = await Http.GetAsync(release.ExeUrl, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+            try
+            {
+                await DownloadFileAsync(release.ExeUrl, target, progress).ConfigureAwait(false);
+            }
+            catch (Exception) when (DirectGitHubUrl(release.ExeUrl) != null)
+            {
+                if (File.Exists(target)) File.Delete(target);
+                await DownloadFileAsync(DirectGitHubUrl(release.ExeUrl), target, progress).ConfigureAwait(false);
+            }
+            string actual;
+            using (var sha = SHA256.Create())
+            using (FileStream file = File.OpenRead(target))
+                actual = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
+            if (actual != expected)
+            {
+                File.Delete(target);
+                throw new InvalidDataException("SHA-256 校验失败 / SHA-256 mismatch");
+            }
+            return target;
+        }
+
+        static async Task DownloadFileAsync(string url, string target, IProgress<int> progress)
+        {
+            using (HttpResponseMessage response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
             {
                 response.EnsureSuccessStatusCode();
                 long total = response.Content.Headers.ContentLength ?? -1;
@@ -244,16 +298,6 @@ namespace ClaudeAutoPass
                     }
                 }
             }
-            string actual;
-            using (var sha = SHA256.Create())
-            using (FileStream file = File.OpenRead(target))
-                actual = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
-            if (actual != expected)
-            {
-                File.Delete(target);
-                throw new InvalidDataException("SHA-256 校验失败 / SHA-256 mismatch");
-            }
-            return target;
         }
 
         /// <summary>Swaps the running exe for the downloaded one and starts it. Windows allows renaming a running exe.</summary>
